@@ -1,7 +1,7 @@
 mod audio;
 mod custom_event;
 mod external_interface;
-mod java;
+pub(crate) mod java;
 mod keycodes;
 mod local_proxy;
 mod molelog;
@@ -44,7 +44,7 @@ use ruffle_core::{
     backend::navigator::OwnedFuture,
     events::{LogicalKey, MouseButton, PlayerEvent},
     tag_utils::SwfMovie,
-    Player, PlayerBuilder, StageScaleMode, ViewportDimensions,
+    Player, PlayerBuilder, StageAlign, StageScaleMode, ViewportDimensions,
 };
 
 // MoleRuffle:游戏加载地址 —— 运行时从 Kotlin 侧读取(支持平行服的版本切换:
@@ -83,6 +83,9 @@ mod perf {
     ///   注意:摩尔庄园的 SWF 是 24FPS,调高上限不会让动画更流畅(Flash 时间轴
     ///   按自己的帧率推进),这个开关是用来**限帧省电/控温**的。
     pub static FPS_CAP: AtomicU32 = AtomicU32::new(0);
+    /// ★ v5.31:待应用的强制游戏帧率(0=解除)。启动时 Kotlin 推送可能早于 player
+    ///   就绪(事件被丢),player 建好后从这读取补应用(突破 SWF 24FPS 用)。
+    pub static FORCED_FPS: AtomicU32 = AtomicU32::new(0);
     /// 渲染后端名(Vulkan / Gl 等),渲染器创建时写一次。
     pub static BACKEND: Mutex<String> = Mutex::new(String::new());
 }
@@ -560,8 +563,15 @@ async fn run(app: AndroidApp) {
                                             .with_ui(ui_backend::AndroidUiBackend::new())
                                             // MoleRuffle:域名 spoof(让 Client.swf 以为在官网,不 navigateToURL 弹走)+
                                             //   ShowAll 等比缩放铺满屏(摩尔庄园舞台固定 960x560)。
+                                            // ★ v5.30:align 也强制(fixed 空值居中)——
+                                            //   之前只锁了 scaleMode,小游戏 AS3 仍能改 stage.align
+                                            //   且退出后残留(set_movie 不重置 stage 状态)→ 主游戏
+                                            //   build_matrices 用残留 align 算出内容贴顶/下方白条,
+                                            //   viewport_matrix 偏移还导致拖拽放置错位。锁死后
+                                            //   小游戏改不动,退出即恢复居中,白条/偏移同根除。
                                             .with_spoofed_url(Some(mole_swf_url.clone()))
                                             .with_scale_mode(StageScaleMode::ShowAll, true)
+                                            .with_align(StageAlign::empty(), true)
                                             .with_autoplay(true)
                                         .build(),
                                     }
@@ -588,6 +598,18 @@ async fn run(app: AndroidApp) {
                                 player_lock.set_letterbox(ruffle_core::config::Letterbox::On);
 
                                 player_lock.set_viewport_dimensions(dimensions);
+
+                                // ★ v5.31:补应用持久化的强制游戏帧率(突破 SWF 24FPS)。
+                                //   Kotlin 启动时推 nativeSetFpsCap 可能早于 player 就绪,
+                                //   事件被丢;这里从全局原子读回补上。
+                                let saved_fps = perf::FORCED_FPS
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                if saved_fps > 0 {
+                                    player_lock.set_forced_frame_rate(saved_fps as f64);
+                                    log::warn!(
+                                        "MoleRuffle: 补应用强制游戏帧率 {saved_fps} FPS"
+                                    );
+                                }
 
                                 // MoleRuffle:内置默认字体 _sans/_serif/_typewriter 也路由到 CJK
                                 //   (catch-all UI 后端会把任意名字解析成系统 CJK 字体)。
@@ -874,6 +896,23 @@ async fn run(app: AndroidApp) {
                 resume_grace_frames = resume_grace_frames.max(2);
                 log::warn!("MoleRuffle: 渲染画质 = {:?}", q);
             }
+            Ok(RuffleEvent::SetForcedFps(fps)) => {
+                // ★ v5.31:强制游戏帧率(突破 SWF 的 24FPS)——
+                //   经 ruffle 的 forced_frame_rate 机制锁定,游戏逻辑/动画按设定帧率跑。
+                //   0 = 解除,恢复 SWF 原生帧率。同时记全局(player 未就绪时补应用)。
+                perf::FORCED_FPS.store(fps, std::sync::atomic::Ordering::Relaxed);
+                if let Some(player) = playerbox.as_ref() {
+                    if let Ok(mut p) = player.player.lock() {
+                        p.set_forced_frame_rate(fps as f64);
+                        needs_redraw = true;
+                    }
+                }
+                log::warn!(
+                    "MoleRuffle: 游戏帧率已{}({})",
+                    if fps > 0 { "强制锁定" } else { "解除强制" },
+                    if fps > 0 { format!("{fps} FPS") } else { "恢复SWF原生".to_string() }
+                );
+            }
             Ok(RuffleEvent::SetRenderScale(pct)) => {
                 // v5.5 方案②:运行时实时改渲染分辨率(降采样)。改用 ruffle 官方
                 //   player.set_viewport_dimensions() 安全路径 —— 内部只重新 configure 交换链
@@ -982,7 +1021,24 @@ async fn run(app: AndroidApp) {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(player) = playerbox.as_ref() {
                     if let Ok(mut p) = player.player.lock() {
+                        // ★ v5.32:同时补发 Backspace 的 KeyDown/KeyUp ——
+                        //   密码类小游戏(按钮焦点+KEY_DOWN)收不到 TextControl,
+                        //   之前软键盘能打数字但**删不掉**(转盘只进不退)。
+                        //   与 ImeText 补发按键同思路:文本路径+按键路径双发。
+                        let bs_key = ruffle_core::events::KeyDescriptor {
+                            physical_key: ruffle_core::events::PhysicalKey::Backspace,
+                            logical_key: ruffle_core::events::LogicalKey::Named(
+                                ruffle_core::events::NamedKey::Backspace,
+                            ),
+                            key_location: ruffle_core::events::KeyLocation::Standard,
+                        };
                         for _ in 0..n.min(64) {
+                            p.handle_event(PlayerEvent::KeyDown {
+                                key: bs_key.clone(),
+                            });
+                            p.handle_event(PlayerEvent::KeyUp {
+                                key: bs_key.clone(),
+                            });
                             p.handle_event(PlayerEvent::TextControl {
                                 code: ruffle_core::events::TextControlCode::Backspace,
                             });
@@ -999,6 +1055,50 @@ async fn run(app: AndroidApp) {
                 if let Some(player) = playerbox.as_ref() {
                     if let Ok(mut p) = player.player.lock() {
                         for c in text.chars() {
+                            // ★ v5.31:软键盘字符**同时补发 KeyDown/KeyUp** ——
+                            //   之前只发 TextInput(文本输入路径),但部分小游戏
+                            //   (如警署 FlowRPG 的机器人密码:反编译实锤 numInput 是
+                            //   SimpleButton 焦点 + KeyboardEvent.KEY_DOWN 拨数字转盘)
+                            //   监听的是**按键事件**,TextInput 对它们完全无效 →
+                            //   "手动弹软键盘输入数字没反应"。补发按键事件后,
+                            //   这类"按钮焦点+KEY_DOWN"游戏也能吃软键盘输入。
+                            //   字符→键描述符:数字用 Digit0-9,回车用 Enter,其余 KeyA 占位。
+                            let (phys, logical) = if c == '\r' || c == '\n' {
+                                (
+                                    ruffle_core::events::PhysicalKey::Enter,
+                                    ruffle_core::events::LogicalKey::Named(
+                                        ruffle_core::events::NamedKey::Enter,
+                                    ),
+                                )
+                            } else if c.is_ascii_digit() {
+                                let digit = match c {
+                                    '0' => ruffle_core::events::PhysicalKey::Digit0,
+                                    '1' => ruffle_core::events::PhysicalKey::Digit1,
+                                    '2' => ruffle_core::events::PhysicalKey::Digit2,
+                                    '3' => ruffle_core::events::PhysicalKey::Digit3,
+                                    '4' => ruffle_core::events::PhysicalKey::Digit4,
+                                    '5' => ruffle_core::events::PhysicalKey::Digit5,
+                                    '6' => ruffle_core::events::PhysicalKey::Digit6,
+                                    '7' => ruffle_core::events::PhysicalKey::Digit7,
+                                    '8' => ruffle_core::events::PhysicalKey::Digit8,
+                                    _ => ruffle_core::events::PhysicalKey::Digit9,
+                                };
+                                (digit, ruffle_core::events::LogicalKey::Character(c))
+                            } else {
+                                (
+                                    ruffle_core::events::PhysicalKey::KeyA,
+                                    ruffle_core::events::LogicalKey::Character(c),
+                                )
+                            };
+                            let key_desc = ruffle_core::events::KeyDescriptor {
+                                physical_key: phys,
+                                logical_key: logical,
+                                key_location: ruffle_core::events::KeyLocation::Standard,
+                            };
+                            p.handle_event(PlayerEvent::KeyDown {
+                                key: key_desc.clone(),
+                            });
+                            p.handle_event(PlayerEvent::KeyUp { key: key_desc });
                             p.handle_event(PlayerEvent::TextInput { codepoint: c });
                         }
                         needs_redraw = true;
@@ -1204,6 +1304,17 @@ async fn run(app: AndroidApp) {
             perf::FRAME_US.store(dt.min(u32::MAX as u128) as u32, std::sync::atomic::Ordering::Relaxed);
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
+                    // ★ v5.35:加载加速**全部回退**(v5.31~v5.34 的四轮尝试教训)——
+                    //   v5.31 帧等待归零:无效(瓶颈是游戏帧率不是事件循环);
+                    //   v5.33 dt×6:登录界面时间被加速,按钮点不了;
+                    //   v5.33b preload 泵(none 限):事件循环死锁;
+                    //   v5.34 限时限泵:ANR——泵+爆发检测+前置GC 长期霸占渲染线程,
+                    //     UI 线程饿死 5 秒 → 系统 ANR 强杀(日志铁证:
+                    //     "Input dispatching timed out... Waited 5000ms")。
+                    //   结论:家具逐个蹦是游戏 AS3 串行 QueueLoader 的固有节奏
+                    //   (每家具 2-3 游戏帧),引擎侧任何"加速"都会带来更严重的
+                    //   副作用,不值得。恢复原生 tick,2-4 秒的加载节奏可接受。
+                    //   (多次进出场景崩溃的防护仍由崩溃检测+后端互切兜底。)
                     player.tick(FloatDuration::from_millis(dt as f64 / 1000.0));
                     next_frame_time = Some(new_time + player.time_til_next_frame());
                     needs_redraw = player.needs_render();
@@ -1540,15 +1651,25 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeSetRenderScale(
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeSetFpsCap(
-    _env: JNIEnv,
-    _this: JObject,
+    mut env: JNIEnv,
+    this: JObject,
     fps: jint,
 ) {
     let v = if fps <= 0 { 0 } else { fps as u32 };
     perf::FPS_CAP.store(v, std::sync::atomic::Ordering::Relaxed);
+    // ★ v5.31:帧率上限同时**强制游戏帧率**(突破 SWF 的 24FPS 限制)——
+    //   ruffle 的 forced_frame_rate 机制:锁定后 SWF 的 stage.frameRate 改不动,
+    //   游戏逻辑/动画按设定帧率跑。设 0(不限)时恢复 SWF 原生 24FPS。
+    //   经事件循环在渲染线程安全点执行(和 set_render_scale 同模式)。
+    match env.get_rust_field::<_, _, Sender<RuffleEvent>>(this, "eventLoopHandle") {
+        Ok(event_loop) => {
+            let _ = event_loop.send(RuffleEvent::SetForcedFps(v));
+        }
+        Err(_) => {} // 渲染器未就绪(首启早期)时静默忽略,player 建好后由 Rust 自动补应用。
+    }
     log::warn!(
-        "MoleRuffle: 帧率上限 = {}",
-        if v == 0 { "不限".to_string() } else { format!("{v} FPS") }
+        "MoleRuffle: 帧率上限 = {}(同时强制游戏帧率)",
+        if v == 0 { "不限(恢复SWF原生)".to_string() } else { format!("{v} FPS") }
     );
 }
 

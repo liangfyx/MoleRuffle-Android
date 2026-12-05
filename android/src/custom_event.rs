@@ -49,4 +49,7 @@ pub enum RuffleEvent {
     ///   (任务界面开着切分辨率就崩的真因)。本事件在事件循环里、下一帧 render 之前处理,
     ///   先让 Kotlin setFixedSize 再 recreate_surface_unsafe,最后留 grace frames 缓冲。
     SetRenderScale(u8),
+    /// MoleRuffle:强制游戏帧率(突破 SWF 的 24FPS)。0 = 解除强制、恢复 SWF 原生帧率。
+    ///   经 ruffle 的 forced_frame_rate 机制:锁定后 SWF 的 stage.frameRate 改不动。
+    SetForcedFps(u32),
 }

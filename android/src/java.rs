@@ -36,6 +36,8 @@ pub struct JavaInterface {
     set_surface_fixed_size: JMethodID,
     /// MoleRuffle:读已保存的渲染分辨率档位(25~100,默认 100)。
     get_render_scale: JMethodID,
+    /// MoleRuffle:游戏内 navigateToURL(掉线重登)→ 重启游戏(进程级重置)。
+    restart_game: JMethodID,
 }
 
 static JAVA_INTERFACE: OnceLock<JavaInterface> = OnceLock::new();
@@ -331,6 +333,18 @@ impl JavaInterface {
         }
     }
 
+    /// MoleRuffle:游戏内 navigateToURL(掉线点"重新登录")→ 重启游戏。
+    pub fn restart_game(env: &mut JNIEnv, this: &JObject) {
+        let _ = unsafe {
+            env.call_method_unchecked(
+                this,
+                Self::get().restart_game,
+                ReturnType::Primitive(Primitive::Void),
+                &[],
+            )
+        };
+    }
+
     pub fn get() -> &'static JavaInterface {
         JAVA_INTERFACE
             .get()
@@ -390,6 +404,9 @@ impl JavaInterface {
             get_render_scale: env
                 .get_method_id(class, "getRenderScale", "()I")
                 .expect("getRenderScale must exist"),
+            restart_game: env
+                .get_method_id(class, "restartGame", "()V")
+                .expect("restartGame must exist"),
         });
     }
 }

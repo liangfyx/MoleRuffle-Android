@@ -223,6 +223,10 @@ class PlayerActivity : GameActivity() {
     private var imeHeightPx = 0
     // "程序以为键盘开着,但系统里键盘其实已经关了"的起始时刻,用于自愈。
     private var kbPendingSince = 0L
+
+    // ★ v5.31:最近一次"请求弹键盘"的时刻(uptimeMillis)。弹出动画期间(IME_GRACE_MS 内)
+    //   两套收起检测的"不可见"信号是假信号,一律忽略,防止键盘刚弹就被掐死。
+    private var imeShowRequestedAt = 0L
     // 脱钩看门狗的"强补弹"是否已做过一次(1.2s 补弹、2.6s 还不行才退场)。
     private var kbDriftRetried = false
     // 上一次"窗口可见区域高度",用于可见区域法检测键盘收起。
@@ -464,6 +468,11 @@ class PlayerActivity : GameActivity() {
     // Used by Rust
     private fun showImeProxy() {
         val bar = imeProxy ?: return
+        // ★ v5.31:记录"请求弹键盘"的时刻 —— 弹出动画期间(约1.5s)insets 会先报一次
+        //   "不可见"的旧状态,两套收起检测(insets 监听/GlobalLayout)会把它误判成
+        //   "用户关了键盘"→ syncKeyboardHidden → 键盘刚弹就被自己掐死(日志实锤:
+        //   05:05:36 显示软键盘 → 同秒 键盘已由系统侧收起,循环)。宽限期内忽略收起信号。
+        imeShowRequestedAt = android.os.SystemClock.uptimeMillis()
         runOnUiThread {
             cancelImeRetries()
             kbPendingSince = 0L
@@ -960,6 +969,9 @@ class PlayerActivity : GameActivity() {
                 nativeSetQuality(renderQuality)
             } catch (_: Throwable) {
             }
+            // ★ v5.33:此时 native 已就绪,把崩溃检测缓冲的日志落盘
+            //(含上次崩溃的 reason/堆栈/降档记录)。
+            flushCrashLogBuffer()
         }
         // 把缓存上限推给 Rust,并先按上限裁一次(上次运行可能超限)。
         layout.post { applyCacheLimit() }
@@ -984,8 +996,19 @@ class PlayerActivity : GameActivity() {
             // 实时刷新:每次 insets 变化都重算输入条位置(键盘高度动画期间会连续回调)。
             imeHeightPx = if (imeH > 0) imeH else 0
             applyImeBarPosition(imeHeightPx)
-            if (imeVisible) kbPendingSince = 0L
+            if (imeVisible) {
+                kbPendingSince = 0L
+                // ★ v5.31:键盘真弹出来了 → 宽限期结束,之后用户主动收起立即生效。
+                imeShowRequestedAt = 0L
+            }
             if (!imeVisible && lastImeVisible) {
+                // ★ v5.31:弹起宽限期内(刚请求弹键盘 <1.5s)的"不可见"是弹出动画的
+                //   假信号(insets 先报旧状态),忽略 —— 否则键盘刚弹就被 syncKeyboardHidden
+                //   掐死(警署小游戏密码框点不进/手动弹键盘输入无效的根因)。
+                val inGrace = android.os.SystemClock.uptimeMillis() - imeShowRequestedAt < 1500
+                if (inGrace) {
+                    logToRust("IME 弹起宽限期内忽略一次收起信号(弹出动画假信号)")
+                } else {
                 // 用户用返回键/键盘自带收起钮关了键盘:通知 Rust 同步状态,
                 // 同时把输入条彻底收掉并交还焦点(否则游戏里其它控件点不动)。
                 try {
@@ -993,6 +1016,7 @@ class PlayerActivity : GameActivity() {
                 } catch (_: Throwable) {
                 }
                 hideImeProxy()
+                }
             }
             lastImeVisible = imeVisible
             insets
@@ -1024,6 +1048,13 @@ class PlayerActivity : GameActivity() {
         val grew = h - lastVisibleHeight
         lastVisibleHeight = h
         if (grew > dp(80) && imeProxy?.visibility == View.VISIBLE) {
+            // ★ v5.31:弹起宽限期内忽略(弹出动画期间可见区域会先短暂"变高"一次,
+            //   是假信号;与 insets 监听同一套宽限期)。
+            val inGrace = android.os.SystemClock.uptimeMillis() - imeShowRequestedAt < 1500
+            if (inGrace) {
+                logToRust("可见区域变高 ${grew}px 但在 IME 弹起宽限期内,忽略(假信号)")
+                return@OnGlobalLayoutListener
+            }
             logToRust("可见区域变高 ${grew}px → 键盘已收起,退出键盘模式")
             imeHeightPx = 0
             hideImeProxy()
@@ -1561,31 +1592,113 @@ class PlayerActivity : GameActivity() {
     /**
      * ★ MoleRuffle:崩溃兜底(借鉴 mole-flash-android 的 CrashProbe)——
      *   Adreno GLES 驱动崩(__memset_aarch64 in gl.flush)是驱动层问题,改代码难根治。
-     *   这里用 Android 的 ApplicationExitInfo 检测上次进程是否崩溃/ANR,若是则自动把渲染分辨率降一档,
-     *   降低 GPU 压力、减少下次崩溃概率。崩了能自愈,用户几乎无感。
+     *   v5.28 起升级为「证据驱动后端降级链」(借鉴 mole-flash-android 1.2.4+):
+     *   - 每次检测到崩溃,当前渲染后端的连续崩溃计数 +1;
+     *   - 同一后端**连续崩 2 次** → 自动切换到另一个后端( GLES↔Vulkan 互切)并重置分辨率 75%,
+     *     避免死守崩坏后端(日志:35% 分辨率仍崩,证明分辨率无关的驱动崩溃,切后端才是正解);
+     *   - 未到 2 次 → 只降分辨率一档(降低 GPU 压力);
+     *   - 切后端需要重启生效,本次会话继续用旧后端跑,下次启动落到新后端。
      */
+    // ★ v5.33:崩溃检测日志缓冲 —— detectCrashAndDowngrade 在 onCreate 早期跑,
+    //   那时 Rust 的 mole.log 还没就绪,logToRust 的消息全被静默丢弃
+    //   (证据:分辨率 75→60 降档生效了但日志一条都没有)。先缓存,布局完成后统一落盘。
+    private val crashLogBuffer = java.util.concurrent.ConcurrentLinkedQueue<String>()
+
     private fun detectCrashAndDowngrade() {
         try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return // ApplicationExitInfo 需 API 30+
             val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
             val exitInfos = am.getHistoricalProcessExitReasons(null, 0, 5)
             for (info in exitInfos) {
+                // ★ v5.33:补上 REASON_CRASH_NATIVE(值5) —— 原生崩溃(SIGSEGV 等)报的是
+                //   这个,不是 REASON_CRASH(值4,Java 崩溃)。之前只查 4/6 → 8 个会话
+                //   全 Gl、后端互切从未触发、只匹配到过一次 Java 层崩溃(降了一次分辨率)。
+                //   ★ v5.35:ANR(reason=6)不再计入 —— ANR 是"输入派发超时/UI 线程
+                //   饿死",与渲染后端无关,误计入会把好端切来切去。
                 if (info.reason == android.app.ApplicationExitInfo.REASON_CRASH
-                    || info.reason == android.app.ApplicationExitInfo.REASON_ANR
+                    || info.reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
                 ) {
-                    val old = renderScalePct
-                    val newPct = (old - 15).coerceAtLeast(35) // 降一档,最低 35%
-                    if (newPct < old) {
-                        renderScalePct = newPct
-                        logToRust("MoleRuffle: 检测到上次崩溃(reason=${info.reason}),自动降档渲染分辨率 $old% -> $newPct%")
-                    } else {
-                        logToRust("MoleRuffle: 检测到上次崩溃但分辨率已到最低($old%),不再降档")
+                    // ★ v5.32:崩溃堆栈落盘 —— 系统日志(tombstone)被平板限制后,
+                    //   ApplicationExitInfo 是唯一的原生崩溃证据。先进缓冲,稍后落盘。
+                    crashLogBuffer.add("MoleRuffle: 上次进程退出 reason=${info.reason}(${info.description})")
+                    // ★ v5.36:多路堆栈提取 —— Java 崩溃走 exceptionStackTrace;
+                    //   native 崩溃(reason=5)堆栈在 traceInputStream(系统保存的 trace 文本),
+                    //   读前 60 行。之前只反射前者,mole(6) 实锤 native 崩溃全部提取失败。
+                    try {
+                        var stack: String? = null
+                        try {
+                            stack = info.javaClass.getMethod("getExceptionStackTrace")
+                                .invoke(info) as? String
+                        } catch (_: Throwable) {
+                        }
+                        if (stack.isNullOrEmpty()) {
+                            try {
+                                val pfd = info.javaClass.getMethod("getTraceInputStream")
+                                    .invoke(info) as? android.os.ParcelFileDescriptor
+                                if (pfd != null) {
+                                    pfd.use { p ->
+                                        java.io.FileInputStream(p.fileDescriptor).use { fis ->
+                                            // 只读前 64KB(tombstone 可能几 MB,60 行证据足够)
+                                            val buf = ByteArray(64 * 1024)
+                                            val n = fis.read(buf)
+                                            if (n > 0) {
+                                                stack = String(buf, 0, n, Charsets.UTF_8)
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        if (!stack.isNullOrEmpty()) {
+                            crashLogBuffer.add("MoleRuffle: 上次崩溃堆栈(前 60 行):\n" + stack!!.lines().take(60).joinToString("\n"))
+                        } else {
+                            crashLogBuffer.add("MoleRuffle: (堆栈不可提取:既无 exceptionStackTrace 也读不到 traceInputStream)")
+                        }
+                    } catch (t: Throwable) {
+                        crashLogBuffer.add("MoleRuffle: 崩溃堆栈提取失败: $t")
                     }
-                    break // 只按最近一次崩溃降一档
+                    val sp = getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    val backend = sp.getString("render_backend", "gl") ?: "gl"
+                    val crashes = sp.getInt("backend_crash_streak_$backend", 0) + 1
+                    sp.edit().putInt("backend_crash_streak_$backend", crashes).apply()
+
+                    if (crashes >= 2) {
+                        // ★ 连续崩 2 次:切后端 + 清零两后端计数 + 分辨率重置 75%
+                        val other = if (backend == "gl") "vulkan" else "gl"
+                        sp.edit()
+                            .putString("render_backend", other)
+                            .putInt("backend_crash_streak_gl", 0)
+                            .putInt("backend_crash_streak_vulkan", 0)
+                            .apply()
+                        renderScalePct = 75
+                        crashLogBuffer.add("MoleRuffle: 检测到上次崩溃(本后端连续第${crashes}次),切换渲染后端 $backend -> $other 并重置分辨率75%(重启生效)")
+                    } else {
+                        val old = renderScalePct
+                        val newPct = (old - 15).coerceAtLeast(35) // 降一档,最低 35%
+                        if (newPct < old) {
+                            renderScalePct = newPct
+                            crashLogBuffer.add("MoleRuffle: 检测到上次崩溃(本后端连续第${crashes}次,reason=${info.reason}),自动降档渲染分辨率 $old% -> $newPct%")
+                        } else {
+                            crashLogBuffer.add("MoleRuffle: 检测到上次崩溃(本后端连续第${crashes}次)但分辨率已到最低($old%),下次崩溃将切换渲染后端")
+                        }
+                    }
+                    break // 只按最近一次崩溃处理
                 }
             }
         } catch (t: Throwable) {
-            logToRust("MoleRuffle: 崩溃检测失败: $t")
+            crashLogBuffer.add("MoleRuffle: 崩溃检测失败: $t")
+        }
+    }
+
+    /** ★ v5.33:把崩溃检测缓冲的日志真正写进 mole.log(native 就绪后调)。 */
+    private fun flushCrashLogBuffer() {
+        while (true) {
+            val msg = crashLogBuffer.poll() ?: break
+            try {
+                logToRust(msg)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -2402,8 +2515,8 @@ class PlayerActivity : GameActivity() {
             "   卡顿再配合:图像设置 → 分辨率 75% 或 50% 降低填充率。",
             "",
             "Q2 动画一顿一顿 / 不流畅?",
-            "A  摩尔庄园的动画是 Flash 时间轴驱动,**原生就是 24FPS**,调高帧率不会更顺。",
-            "   想更顺:分辨率 75% + 画质「低」(关掉位图平滑等开销)。另外开着日志会掉帧,",
+            "A  v5.31 起可在「图像设置 → 帧率上限」设 30/48/60 **强制游戏帧率**(突破原生 24FPS)。",
+            "   想更顺:帧率 48/60 + 分辨率 75% + 画质「中」。另外开着日志会掉帧,",
             "   平时记得在「日志与诊断」里关掉日志记录。",
             "",
             "Q3 打字后点不动游戏里其它元素?",
@@ -2598,7 +2711,7 @@ class PlayerActivity : GameActivity() {
         header("帧率上限(即时生效)", R.drawable.ic_chart)
         val fpsGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         val fpsIds = LinkedHashMap<Int, Int>()
-        for (f in listOf(0, 60, 30, 24)) {
+        for (f in listOf(0, 60, 48, 30, 24)) {
             val rb = RadioButton(this).apply {
                 id = View.generateViewId()
                 text = if (f == 0) "不限" else "$f"
@@ -2619,15 +2732,16 @@ class PlayerActivity : GameActivity() {
             }
             android.widget.Toast.makeText(
                 this,
-                if (f == 0) "帧率上限:不限" else "帧率上限:$f FPS",
+                if (f == 0) "帧率:恢复 SWF 原生(24)" else "帧率:强制锁定 $f FPS(突破 24)",
                 android.widget.Toast.LENGTH_SHORT
             ).show()
         }
         fpsGroup.check(fpsIds[fpsCap] ?: fpsIds[0]!!)
         box.addView(fpsGroup)
         note(
-            "摩尔庄园的动画是 Flash 时间轴驱动的(原生 24FPS),**调高上限不会让它更流畅**; " +
-                "这个开关是用来**限帧省电/控温**的(比如设 30 或 24 会更凉、更省电)。想要更顺,请调上面的渲染分辨率。"
+            "★ v5.31 起这个开关会**强制游戏帧率**(突破 Flash 原生 24FPS):设 30/48/60 时" +
+                "游戏逻辑和动画按设定帧率跑,更流畅跟手(需设备性能跟上,发热会增加)。设「不限」= " +
+                "恢复 SWF 原生 24FPS。也可以反过来**限帧省电**(设 24 最省)。"
         )
 
         // ── 渲染后端(崩溃绕行)—— ★重启生效,与上面的即时项不同 ──
@@ -2653,6 +2767,12 @@ class PlayerActivity : GameActivity() {
                 ?: return@setOnCheckedChangeListener
             getSharedPreferences("settings", Context.MODE_PRIVATE)
                 .edit().putString("render_backend", key).apply()
+            // ★ v5.28:用户主动切后端 → 清零崩溃计数,避免带着旧计数被自动降级立刻切走
+            getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .edit()
+                .putInt("backend_crash_streak_gl", 0)
+                .putInt("backend_crash_streak_vulkan", 0)
+                .apply()
             val label = if (key == "gl") "OpenGL ES" else "Vulkan"
             // 后端需重启才生效 → 弹确认直接重启(避免用户忘记)。
             android.app.AlertDialog.Builder(this)
@@ -3426,6 +3546,14 @@ class PlayerActivity : GameActivity() {
         intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         startActivity(intent)
         Runtime.getRuntime().exit(0)
+    }
+
+    /** ★ v5.31:游戏内 navigateToURL(掉线点"重新登录")→ 由 Rust 侧调用,直接重启游戏。
+     *  之前掉线重登会弹"用浏览器打开链接"选择框(原版网页行为),毫无用处;
+     *  重启 App = 重新加载 Client.swf 走完整登录流程,进程级重置还顺带清内存。 */
+    fun restartGame() {
+        logToRust("MoleRuffle: 掉线重登 → 重启游戏(navigateToURL 拦截)")
+        restartApp()
     }
 
     /** 简单日志:写 logcat(ruffle tag),供真机排查。 */
