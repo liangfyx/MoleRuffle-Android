@@ -1,0 +1,13 @@
+diff --git a/core/src/avm2/object/loaderinfo_object.rs b/core/src/avm2/object/loaderinfo_object.rs
+index dfe113e80..b35de03b3 100644
+--- a/core/src/avm2/object/loaderinfo_object.rs
++++ b/core/src/avm2/object/loaderinfo_object.rs
+@@ -285,7 +285,7 @@ impl<'gc> LoaderInfoObject<'gc> {
+         //   → 13 次切换后崩溃。根因:MovieLibrary 里的 BitmapCharacter/GraphicShared
+         //   缓存了 GPU 纹理句柄,永远不释放。
+         //   修复:unload 时清空这些 GPU 句柄(懒重建,下次访问自动重新注册)。
+-        let movie = self.0.loaded_stream.get().movie().clone();
++        let movie = self.0.loaded_stream.borrow().movie().clone();
+         let lib = context.library.library_for_movie_mut(movie);
+         for (_, character) in lib.characters() {
+             if let Character::Bitmap(bitmap) = character {
