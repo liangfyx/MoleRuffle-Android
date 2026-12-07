@@ -1304,17 +1304,18 @@ async fn run(app: AndroidApp) {
             perf::FRAME_US.store(dt.min(u32::MAX as u128) as u32, std::sync::atomic::Ordering::Relaxed);
             if let Some(player) = playerbox.as_ref() {
                 if let Ok(mut player) = player.player.lock() {
-                    // ★ v5.35:加载加速**全部回退**(v5.31~v5.34 的四轮尝试教训)——
-                    //   v5.31 帧等待归零:无效(瓶颈是游戏帧率不是事件循环);
-                    //   v5.33 dt×6:登录界面时间被加速,按钮点不了;
-                    //   v5.33b preload 泵(none 限):事件循环死锁;
-                    //   v5.34 限时限泵:ANR——泵+爆发检测+前置GC 长期霸占渲染线程,
-                    //     UI 线程饿死 5 秒 → 系统 ANR 强杀(日志铁证:
-                    //     "Input dispatching timed out... Waited 5000ms")。
-                    //   结论:家具逐个蹦是游戏 AS3 串行 QueueLoader 的固有节奏
-                    //   (每家具 2-3 游戏帧),引擎侧任何"加速"都会带来更严重的
-                    //   副作用,不值得。恢复原生 tick,2-4 秒的加载节奏可接受。
-                    //   (多次进出场景崩溃的防护仍由崩溃检测+后端互切兜底。)
+                    // ★ v5.37:离开地图 → 场景切换 GC(帧间安全点)。
+                    //   游戏的"离开地图"消息是旧场景资源刚被标记为垃圾的精确时机,
+                    //   此时做完整 GC = 旧资源立即释放,新场景分配时内存是干净的。
+                    //   与之前失败的"加速"方案完全不同:
+                    //   - 不是"加载爆发时"做(那时新资源已开始分配,太迟)
+                    //   - 而是"离开地图"时做(旧资源刚释放,新资源还没来)
+                    //   - 不涉及任何加速/时间操作,只做一次资源回收
+                    //   - 在 tick 前的帧间安全点执行,不饿死 UI 线程
+                    if crate::trace::take_scene_leave_gc() {
+                        player.mole_scene_gc();
+                        log::info!("MoleRuffle: 离开地图 → 场景切换 GC(旧资源已释放)");
+                    }
                     player.tick(FloatDuration::from_millis(dt as f64 / 1000.0));
                     next_frame_time = Some(new_time + player.time_til_next_frame());
                     needs_redraw = player.needs_render();
